@@ -10,7 +10,6 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
-from rembg import new_session, remove
 import requests
 import streamlit as st
 from google import genai
@@ -65,12 +64,6 @@ class EbayListingDraft(BaseModel):
     )
 
 
-@st.cache_resource
-def get_rembg_session():
-    """Loads the modern BiRefNet AI cutout model once and caches it."""
-    return new_session("birefnet-general-lite")
-
-
 def get_api_keys() -> dict:
     """Loads keys from Streamlit Cloud Secrets first, falling back to local keys.json."""
     keys = {}
@@ -79,6 +72,7 @@ def get_api_keys() -> dict:
             keys["gemini"] = st.secrets["GEMINI_API_KEY"]
             keys["serpapi"] = st.secrets["SERPAPI_API_KEY"]
             keys["imgbb"] = st.secrets["IMGBB_API_KEY"]
+            keys["poof"] = st.secrets.get("POOF_API_KEY", "")
             keys["webhook_url"] = st.secrets.get("WEBHOOK_URL", "")
             keys["webhook_secret"] = st.secrets.get("WEBHOOK_SECRET", "")
             return keys
@@ -186,21 +180,31 @@ def generate_ebay_listing(
 
 def create_ebay_main_image(
     primary_bytes: bytes,
+    poof_key: str = "",
     remove_bg: bool = True,
     canvas_size: int = 1200,
     fill_ratio: float = 0.84,
 ) -> bytes:
-    """Creates a 1:1 white-framed eBay main image using BiRefNet AI background removal or full-photo framing."""
+    """Creates a 1:1 white-framed eBay main image using Poof cloud AI (zero server RAM)."""
     src_img = Image.open(BytesIO(primary_bytes))
     src_img = ImageOps.exif_transpose(src_img).convert("RGBA")
 
-    if remove_bg:
-        cutout = remove(src_img, session=get_rembg_session())
-        # Remove faint semi-transparent background smudges while keeping solid product edges crisp
-        r, g, b, a = cutout.split()
-        a = a.point(lambda p: 0 if p < 115 else (255 if p > 210 else p))
-        cutout = Image.merge("RGBA", (r, g, b, a))
+    # Shrink oversized phone photos first to keep memory tiny and uploads fast
+    src_img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
 
+    if remove_bg and poof_key:
+        upload_buf = BytesIO()
+        src_img.convert("RGB").save(upload_buf, format="JPEG", quality=92)
+        resp = requests.post(
+            "https://api.poof.bg/v1/remove",
+            headers={"x-api-key": poof_key},
+            files={"file": ("product.jpg", upload_buf.getvalue(), "image/jpeg")},
+            timeout=30,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Poof API error ({resp.status_code}): {resp.text[:160]}")
+
+        cutout = Image.open(BytesIO(resp.content)).convert("RGBA")
         bbox = cutout.getbbox()
         if bbox:
             cutout = cutout.crop(bbox)
@@ -350,7 +354,7 @@ ss_input = st.text_input(
     key=f"ebay_ss_{counter}",
 )
 photos = st.file_uploader(
-    "2. Upload product photos (put the main front photo first — taken on a plain table/surface with no hands)",
+    "2. Upload product photos (put the main front photo first — used for Google Lens & 1:1 main image)",
     type=["jpg", "jpeg", "png", "webp"],
     accept_multiple_files=True,
     key=f"ebay_photos_{counter}",
@@ -381,11 +385,21 @@ if st.button("Generate eBay Listing & 1:1 Main Photo", type="primary", width="st
 
                 main_image_bytes = None
                 image_error = None
+                has_bg_key = bool(keys.get("poof"))
                 try:
-                    main_image_bytes = create_ebay_main_image(primary_bytes, remove_bg=True)
+                    main_image_bytes = create_ebay_main_image(
+                        primary_bytes,
+                        poof_key=keys.get("poof", ""),
+                        remove_bg=has_bg_key,
+                    )
                     st.session_state["ebay_images"][clean_ss] = main_image_bytes
                 except Exception as img_exc:
                     image_error = str(img_exc)
+                    # Fallback to clean 1:1 white frame if Poof quota is reached
+                    main_image_bytes = create_ebay_main_image(
+                        primary_bytes, remove_bg=False
+                    )
+                    st.session_state["ebay_images"][clean_ss] = main_image_bytes
 
                 existing_ss = [row["SS Number"] for row in st.session_state["ebay_history"]]
                 duplicate = clean_ss in existing_ss
@@ -450,7 +464,11 @@ if "last_ebay_scan" in st.session_state:
         st.success(f"eBay listing ready for {clean_ss}! Inputs cleared for the next item.")
 
     if image_error:
-        st.warning(f"Listing text succeeded, but 1:1 image cutout failed: {image_error}")
+        st.warning(f"Background cutout fell back to 1:1 white frame ({image_error})")
+    elif not keys.get("poof"):
+        st.info(
+            "Tip: Add a free POOF_API_KEY in Streamlit Secrets to automatically cut out backgrounds."
+        )
 
     with st.expander(f"eBay Listing & 1:1 Main Image ({clean_ss})", expanded=True):
         gen_img = st.session_state["ebay_images"].get(clean_ss)
@@ -464,28 +482,31 @@ if "last_ebay_scan" in st.session_state:
             with img_col2:
                 st.image(gen_img, caption=f"{clean_ss}_ebay_main.png (1:1)", width="stretch")
 
-            mode_col1, mode_col2 = st.columns(2)
-            with mode_col1:
-                if st.button(
-                    "Remove Background (White BG)",
-                    key=f"cutout_{clean_ss}",
-                    width="stretch",
-                ):
-                    with st.spinner("Cutting out background..."):
+            if keys.get("poof"):
+                mode_col1, mode_col2 = st.columns(2)
+                with mode_col1:
+                    if st.button(
+                        "Remove Background (White BG)",
+                        key=f"cutout_{clean_ss}",
+                        width="stretch",
+                    ):
+                        with st.spinner("Cutting out background..."):
+                            st.session_state["ebay_images"][clean_ss] = create_ebay_main_image(
+                                src_photo,
+                                poof_key=keys["poof"],
+                                remove_bg=True,
+                            )
+                            st.rerun()
+                with mode_col2:
+                    if st.button(
+                        "Keep Full Photo (1:1 White Frame)",
+                        key=f"frame_{clean_ss}",
+                        width="stretch",
+                    ):
                         st.session_state["ebay_images"][clean_ss] = create_ebay_main_image(
-                            src_photo, remove_bg=True
+                            src_photo, remove_bg=False
                         )
                         st.rerun()
-            with mode_col2:
-                if st.button(
-                    "Keep Full Photo (1:1 White Frame)",
-                    key=f"frame_{clean_ss}",
-                    width="stretch",
-                ):
-                    st.session_state["ebay_images"][clean_ss] = create_ebay_main_image(
-                        src_photo, remove_bg=False
-                    )
-                    st.rerun()
 
             st.download_button(
                 label=f"Download {clean_ss}_ebay_main.png",
