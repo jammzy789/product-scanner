@@ -67,8 +67,8 @@ class EbayListingDraft(BaseModel):
 
 @st.cache_resource
 def get_rembg_session():
-    """Loads the lightweight background-removal model once and caches it."""
-    return new_session("u2netp")
+    """Loads the high-accuracy general product cutout model and caches it."""
+    return new_session("isnet-general-use")
 
 
 def get_api_keys() -> dict:
@@ -185,21 +185,31 @@ def generate_ebay_listing(
 
 
 def create_ebay_main_image(
-    primary_bytes: bytes, canvas_size: int = 1200, fill_ratio: float = 0.82
+    primary_bytes: bytes,
+    remove_bg: bool = True,
+    canvas_size: int = 1200,
+    fill_ratio: float = 0.84,
 ) -> bytes:
-    """Removes the background for free and centers the product on a 1:1 white square."""
+    """Creates a 1:1 white-framed eBay main image with high-accuracy background removal or full-photo framing."""
     src_img = Image.open(BytesIO(primary_bytes))
     src_img = ImageOps.exif_transpose(src_img).convert("RGBA")
 
-    cutout = remove(src_img, session=get_rembg_session())
+    if remove_bg:
+        cutout = remove(src_img, session=get_rembg_session())
+        # Clean faint background haze while keeping solid product edges crisp
+        r, g, b, a = cutout.split()
+        a = a.point(lambda p: 0 if p < 30 else (255 if p > 225 else p))
+        cutout = Image.merge("RGBA", (r, g, b, a))
 
-    # Trim transparent edges so off-center photos get centered cleanly
-    bbox = cutout.getbbox()
-    if bbox:
-        cutout = cutout.crop(bbox)
+        bbox = cutout.getbbox()
+        if bbox:
+            cutout = cutout.crop(bbox)
+        target_ratio = fill_ratio
+    else:
+        cutout = src_img
+        target_ratio = 0.92
 
-    # Scale product proportionally to fill ~82% of the 1:1 square with clean white margins
-    max_product_dim = int(canvas_size * fill_ratio)
+    max_product_dim = int(canvas_size * target_ratio)
     w, h = cutout.size
     if w > 0 and h > 0:
         scale = max_product_dim / max(w, h)
@@ -207,7 +217,6 @@ def create_ebay_main_image(
         new_h = max(1, int(h * scale))
         cutout = cutout.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-    # Paste onto a pure white 1:1 square background
     canvas = Image.new("RGB", (canvas_size, canvas_size), (255, 255, 255))
     offset_x = (canvas_size - cutout.width) // 2
     offset_y = (canvas_size - cutout.height) // 2
@@ -341,7 +350,7 @@ ss_input = st.text_input(
     key=f"ebay_ss_{counter}",
 )
 photos = st.file_uploader(
-    "2. Upload product photos (put the main front photo first — used for Google Lens & 1:1 main image)",
+    "2. Upload product photos (put the main front photo first — taken on a plain table/surface with no hands)",
     type=["jpg", "jpeg", "png", "webp"],
     accept_multiple_files=True,
     key=f"ebay_photos_{counter}",
@@ -373,7 +382,7 @@ if st.button("Generate eBay Listing & 1:1 Main Photo", type="primary", width="st
                 main_image_bytes = None
                 image_error = None
                 try:
-                    main_image_bytes = create_ebay_main_image(primary_bytes)
+                    main_image_bytes = create_ebay_main_image(primary_bytes, remove_bg=True)
                     st.session_state["ebay_images"][clean_ss] = main_image_bytes
                 except Exception as img_exc:
                     image_error = str(img_exc)
@@ -454,6 +463,29 @@ if "last_ebay_scan" in st.session_state:
                 st.image(src_photo, caption="Original Photo 1", width="stretch")
             with img_col2:
                 st.image(gen_img, caption=f"{clean_ss}_ebay_main.png (1:1)", width="stretch")
+
+            mode_col1, mode_col2 = st.columns(2)
+            with mode_col1:
+                if st.button(
+                    "Remove Background (White BG)",
+                    key=f"cutout_{clean_ss}",
+                    width="stretch",
+                ):
+                    with st.spinner("Cutting out background..."):
+                        st.session_state["ebay_images"][clean_ss] = create_ebay_main_image(
+                            src_photo, remove_bg=True
+                        )
+                        st.rerun()
+            with mode_col2:
+                if st.button(
+                    "Keep Full Photo (1:1 White Frame)",
+                    key=f"frame_{clean_ss}",
+                    width="stretch",
+                ):
+                    st.session_state["ebay_images"][clean_ss] = create_ebay_main_image(
+                        src_photo, remove_bg=False
+                    )
+                    st.rerun()
 
             st.download_button(
                 label=f"Download {clean_ss}_ebay_main.png",
