@@ -6,6 +6,8 @@ from io import BytesIO
 from typing import Literal
 
 import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.worksheet.datavalidation import DataValidation
 import requests
 import streamlit as st
 from google import genai
@@ -23,11 +25,13 @@ ConditionChoice = Literal[
 ]
 
 EXCEL_HEADERS = [
-    "Timestamp",
+    "Item #",
     "SS Number",
     "Product Name",
     "Condition Grade",
     "Item Description",
+    "Form Status",
+    "Scanned At",
 ]
 
 
@@ -146,19 +150,74 @@ def analyze_photos(
 
 
 def build_excel_bytes(history: list[dict]) -> bytes:
-    """Creates an in-memory Excel file of all scanned items so it downloads cleanly in the cloud."""
+    """Creates a formatted Excel workbook ready for bulk form-filling."""
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Scanned Items"
+    ws.title = "Bulk Form Queue"
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=11)
+    zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
+    thin_side = Side(style="thin", color="D9D9D9")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
     ws.append(EXCEL_HEADERS)
-    for item in history:
+    ws.row_dimensions[1].height = 28
+    for col_idx in range(1, len(EXCEL_HEADERS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+
+    for idx, item in enumerate(history, start=1):
+        row_num = idx + 1
         ws.append([
-            item["Timestamp"],
+            idx,
             item["SS Number"],
             item["Product Name"],
             item["Condition Grade"],
             item["Item Description"],
+            "Pending",
+            item["Timestamp"],
         ])
+
+        desc_lines = max(2, (len(item["Item Description"]) // 55) + 2)
+        ws.row_dimensions[row_num].height = min(140, desc_lines * 16)
+
+        for col_idx in range(1, len(EXCEL_HEADERS) + 1):
+            cell = ws.cell(row=row_num, column=col_idx)
+            cell.border = cell_border
+            if idx % 2 == 0:
+                cell.fill = zebra_fill
+            if col_idx in (1, 2, 6, 7):
+                cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+    # Add Pending/Done dropdown in Form Status column so staff can track progress
+    if history:
+        status_dropdown = DataValidation(
+            type="list", formula1='"Pending,Done"', allow_blank=False
+        )
+        ws.add_data_validation(status_dropdown)
+        status_dropdown.add(f"F2:F{len(history) + 1}")
+
+    column_widths = {
+        "A": 9,   # Item #
+        "B": 14,  # SS Number
+        "C": 38,  # Product Name
+        "D": 48,  # Condition Grade
+        "E": 65,  # Item Description
+        "F": 15,  # Form Status
+        "G": 20,  # Scanned At
+    }
+    for col_letter, width in column_widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:G{len(history) + 1}"
+
     buffer = BytesIO()
     wb.save(buffer)
     return buffer.getvalue()
@@ -170,15 +229,25 @@ st.title("Product Photo Scanner")
 keys = get_api_keys()
 if "scan_history" not in st.session_state:
     st.session_state["scan_history"] = []
+if "scan_counter" not in st.session_state:
+    st.session_state["scan_counter"] = 0
 
-ss_input = st.text_input("1. Enter the SS Number", placeholder="e.g. SS101")
+batch_count = len(st.session_state["scan_history"])
+st.caption(f"Current Bulk Batch: **{batch_count}** item(s) ready for Excel export")
+
+counter = st.session_state["scan_counter"]
+ss_input = st.text_input(
+    f"1. Enter the SS Number (Item #{batch_count + 1})",
+    placeholder="e.g. SS101",
+    key=f"ss_input_{counter}",
+)
 photos = st.file_uploader(
     "2. Upload all photos for this item (put the main front photo first)",
     type=["jpg", "jpeg", "png", "webp"],
     accept_multiple_files=True,
+    key=f"photos_{counter}",
 )
 
-# Show uploaded photos in a clean 3-column preview grid
 if photos:
     st.caption("Uploaded Photos Preview (Photo 1 is sent to Google Lens)")
     cols = st.columns(3)
@@ -198,6 +267,9 @@ if st.button("Scan Photos", type="primary", width="stretch"):
         with st.spinner(f"Scanning {clean_ss} with Google Lens & Gemini..."):
             try:
                 scanned = analyze_photos(clean_ss, photos, keys)
+                existing_ss = [row["SS Number"] for row in st.session_state["scan_history"]]
+                duplicate = clean_ss in existing_ss
+
                 row_record = {
                     "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "SS Number": clean_ss,
@@ -206,7 +278,8 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                     "Item Description": scanned.item_description,
                 }
                 st.session_state["scan_history"].append(row_record)
-                st.session_state["last_scan"] = (clean_ss, scanned)
+                st.session_state["last_scan"] = (clean_ss, scanned, duplicate)
+                st.session_state["scan_counter"] += 1
 
                 if keys.get("webhook_url"):
                     requests.post(
@@ -221,33 +294,67 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                         timeout=15,
                     )
 
-                st.success(f"Scanned {clean_ss} successfully!")
+                st.rerun()
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 
 if "last_scan" in st.session_state:
-    clean_ss, scanned = st.session_state["last_scan"]
-    st.subheader("Ready to Copy & Paste into Form")
+    clean_ss, scanned, duplicate = st.session_state["last_scan"]
+    if duplicate:
+        st.warning(
+            f"Saved {clean_ss}, but note that {clean_ss} was already scanned earlier in this batch. "
+            "Use 'Undo Last Item' below if this was a duplicate."
+        )
+    else:
+        st.success(f"Saved {clean_ss} to batch! Input boxes above are cleared and ready for the next item.")
 
-    st.caption("SS Number")
-    st.code(clean_ss, language=None)
+    with st.expander(f"View Last Scanned Item ({clean_ss}) — Individual Copy Boxes", expanded=True):
+        st.caption("SS Number")
+        st.code(clean_ss, language=None)
 
-    st.caption("Product Name")
-    st.code(scanned.product_name, language=None)
+        st.caption("Product Name")
+        st.code(scanned.product_name, language=None)
 
-    st.caption("Condition Grade")
-    st.code(scanned.condition_grade, language=None)
+        st.caption("Condition Grade")
+        st.code(scanned.condition_grade, language=None)
 
-    st.caption("Item Description")
-    st.code(scanned.item_description, language=None)
+        st.caption("Item Description")
+        st.code(scanned.item_description, language=None)
 
 if st.session_state["scan_history"]:
     st.divider()
-    st.subheader("Session Spreadsheet Log")
-    st.dataframe(st.session_state["scan_history"], width="stretch")
+    total = len(st.session_state["scan_history"])
+    st.subheader(f"Bulk Batch Ready for Forms ({total} Items)")
+
     st.download_button(
-        label="Download Spreadsheet (scanned_items.xlsx)",
+        label=f"Download Bulk Excel Sheet ({total} Items)",
         data=build_excel_bytes(st.session_state["scan_history"]),
-        file_name="scanned_items.xlsx",
+        file_name=f"scanned_items_batch_{total}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        width="stretch",
     )
+
+    display_rows = [
+        {
+            "#": i,
+            "SS Number": r["SS Number"],
+            "Product Name": r["Product Name"],
+            "Condition Grade": r["Condition Grade"],
+            "Item Description": r["Item Description"],
+        }
+        for i, r in enumerate(st.session_state["scan_history"], start=1)
+    ]
+    st.dataframe(display_rows, width="stretch", hide_index=True)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Undo Last Item", width="stretch"):
+            st.session_state["scan_history"].pop()
+            st.session_state.pop("last_scan", None)
+            st.rerun()
+    with col2:
+        if st.button("Clear Entire Batch", width="stretch"):
+            st.session_state["scan_history"] = []
+            st.session_state.pop("last_scan", None)
+            st.rerun()
