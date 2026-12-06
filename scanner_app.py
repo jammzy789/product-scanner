@@ -178,7 +178,15 @@ photos = st.file_uploader(
     accept_multiple_files=True,
 )
 
-if st.button("Scan Photos", type="primary", use_container_width=True):
+# Show uploaded photos in a clean 3-column preview grid
+if photos:
+    st.caption("Uploaded Photos Preview (Photo 1 is sent to Google Lens)")
+    cols = st.columns(3)
+    for idx, photo in enumerate(photos):
+        label = f"Photo {idx + 1} (Main)" if idx == 0 else f"Photo {idx + 1}"
+        cols[idx % 3].image(photo, caption=label, width="stretch")
+
+if st.button("Scan Photos", type="primary", width="stretch"):
     clean_ss = normalize_ss(ss_input)
     if not (keys.get("gemini") and keys.get("serpapi") and keys.get("imgbb")):
         st.error("API keys are missing. Please add them in Streamlit Cloud Secrets.")
@@ -200,7 +208,6 @@ if st.button("Scan Photos", type="primary", use_container_width=True):
                 st.session_state["scan_history"].append(row_record)
                 st.session_state["last_scan"] = (clean_ss, scanned)
 
-                # Optional: Also push to a separate Google Sheet if configured in Secrets
                 if keys.get("webhook_url"):
                     requests.post(
                         keys["webhook_url"],
@@ -237,7 +244,7 @@ if "last_scan" in st.session_state:
 if st.session_state["scan_history"]:
     st.divider()
     st.subheader("Session Spreadsheet Log")
-    st.dataframe(st.session_state["scan_history"], use_container_width=True)
+    st.dataframe(st.session_state["scan_history"], width="stretch")
     st.download_button(
         label="Download Spreadsheet (scanned_items.xlsx)",
         data=build_excel_bytes(st.session_state["scan_history"]),
