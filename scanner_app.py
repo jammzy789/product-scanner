@@ -15,6 +15,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 KEYS_FILE = "keys.json"
+ACCURACY_LOG_FILE = "accuracy_log.json"
 
 ConditionChoice = Literal[
     "A+ (New / Sealed) – Brand new, unopened, no use",
@@ -24,14 +25,28 @@ ConditionChoice = Literal[
     "D (Faulty / Parts) – Not working, missing parts, or untested",
 ]
 
-EXCEL_HEADERS = [
+BATCH_EXCEL_HEADERS = [
     "Item #",
     "SS Number",
     "Product Name",
     "Condition Grade",
     "Item Description",
     "Form Status",
+    "Accuracy Rating",
+    "Feedback Issue",
+    "Feedback Note",
+    "Images Used",
     "Scanned At",
+]
+
+ISSUE_CATEGORIES = [
+    "None",
+    "Wrong brand / model",
+    "Missed damage / wear",
+    "Wrong condition grade",
+    "Missing specs / accessories",
+    "Too vague / wordy",
+    "Other",
 ]
 
 
@@ -71,6 +86,78 @@ def get_api_keys() -> dict:
         except Exception:
             return {}
     return {}
+
+
+def load_accuracy_store() -> dict:
+    """Loads persistent all-time scan metrics, feedback history, and custom AI rules."""
+    if os.path.exists(ACCURACY_LOG_FILE):
+        try:
+            with open(ACCURACY_LOG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault("records", [])
+                    data.setdefault("custom_rules", "")
+                    return data
+        except Exception:
+            pass
+    return {"records": [], "custom_rules": ""}
+
+
+def save_accuracy_store(store: dict) -> None:
+    try:
+        with open(ACCURACY_LOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(store, f, indent=2)
+    except Exception:
+        pass
+
+
+def upsert_accuracy_record(record: dict) -> None:
+    """Adds or updates a scan record in the persistent accuracy log."""
+    store = load_accuracy_store()
+    records = store["records"]
+    for idx, existing in enumerate(records):
+        if existing.get("scan_id") == record.get("scan_id"):
+            records[idx] = record
+            save_accuracy_store(store)
+            return
+    records.append(record)
+    save_accuracy_store(store)
+
+
+def build_continuous_improvement_context() -> str:
+    """Builds prompt guidance from custom warehouse rules and recent flagged mistakes."""
+    store = load_accuracy_store()
+    sections = []
+
+    custom_rules = store.get("custom_rules", "").strip()
+    if custom_rules:
+        sections.append(f"Permanent Warehouse Guidelines:\n{custom_rules}")
+
+    flagged = [
+        r
+        for r in store.get("records", [])
+        if r.get("Accuracy Rating") in ("Minor tweak", "Inaccurate")
+        and (r.get("Feedback Issue") not in (None, "", "None") or r.get("Feedback Note"))
+    ]
+    recent_lessons = flagged[-10:]
+    if recent_lessons:
+        lines = []
+        for r in recent_lessons:
+            issue = r.get("Feedback Issue", "Issue")
+            note = r.get("Feedback Note", "").strip()
+            prod = r.get("Product Name", "Unknown item")
+            lesson = f"- [{r.get('Accuracy Rating')} | {issue}] on '{prod}'"
+            if note:
+                lesson += f": {note}"
+            lines.append(lesson)
+        sections.append(
+            "Recent Staff Accuracy Feedback (Avoid repeating these mistakes):\n"
+            + "\n".join(lines)
+        )
+
+    if not sections:
+        return ""
+    return "\n\n" + "\n\n".join(sections)
 
 
 def normalize_ss(raw_ss: str) -> str:
@@ -115,6 +202,7 @@ def analyze_photos(
     primary_bytes = uploaded_files[0].getvalue()
     temp_url = upload_temp_for_lens(primary_bytes, keys["imgbb"])
     lens_matches = query_google_lens(temp_url, keys["serpapi"])
+    improvement_notes = build_continuous_improvement_context()
 
     contents: list[str | types.Part] = []
     for idx, f in enumerate(uploaded_files, start=1):
@@ -133,6 +221,7 @@ def analyze_photos(
         - product_name: Combine the Google Lens matches with any brand, model number, or size visible in the photos to write an accurate, buyer-ready product name.
         - condition_grade: Inspect ALL photos for factory seals, open packaging, scratches, dents, or missing parts. Pick the exact grade matching the worst verified flaw.
         - item_description: Write a clear, concise description ready to paste into the listing form (key specs, colour/size, what is included, and any visible marks or 'Working condition unconfirmed' if electronic and untested).
+        {improvement_notes}
         """
     )
 
@@ -149,53 +238,85 @@ def analyze_photos(
     return ScannedProduct.model_validate_json(response.text)
 
 
-def build_excel_bytes(history: list[dict]) -> bytes:
-    """Creates a formatted Excel workbook ready for bulk form-filling."""
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Bulk Form Queue"
-
+def style_worksheet(ws, headers: list[str], rows_data: list[list], widths: dict) -> None:
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True, size=11)
     zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
     thin_side = Side(style="thin", color="D9D9D9")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    ws.append(EXCEL_HEADERS)
+    ws.append(headers)
     ws.row_dimensions[1].height = 28
-    for col_idx in range(1, len(EXCEL_HEADERS) + 1):
+    for col_idx in range(1, len(headers) + 1):
         cell = ws.cell(row=1, column=col_idx)
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = cell_border
 
-    for idx, item in enumerate(history, start=1):
+    for idx, row_vals in enumerate(rows_data, start=1):
         row_num = idx + 1
-        ws.append([
+        ws.append(row_vals)
+        ws.row_dimensions[row_num].height = 42
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=row_num, column=col_idx)
+            cell.border = cell_border
+            if idx % 2 == 0:
+                cell.fill = zebra_fill
+            cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+    for col_letter, width in widths.items():
+        ws.column_dimensions[col_letter].width = width
+
+    ws.freeze_panes = "A2"
+    if rows_data:
+        last_col = openpyxl.utils.get_column_letter(len(headers))
+        ws.auto_filter.ref = f"A1:{last_col}{len(rows_data) + 1}"
+
+
+def build_batch_excel_bytes(history: list[dict]) -> bytes:
+    """Creates a formatted Excel workbook for bulk form filling + accuracy log."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Bulk Form Queue"
+
+    rows_data = [
+        [
             idx,
             item["SS Number"],
             item["Product Name"],
             item["Condition Grade"],
             item["Item Description"],
             "Pending",
+            item.get("Accuracy Rating", "Unrated"),
+            item.get("Feedback Issue", "None"),
+            item.get("Feedback Note", ""),
+            item.get("Image Count", 1),
             item["Timestamp"],
-        ])
+        ]
+        for idx, item in enumerate(history, start=1)
+    ]
 
+    widths = {
+        "A": 9,   # Item #
+        "B": 14,  # SS Number
+        "C": 36,  # Product Name
+        "D": 46,  # Condition Grade
+        "E": 62,  # Item Description
+        "F": 15,  # Form Status
+        "G": 18,  # Accuracy Rating
+        "H": 24,  # Feedback Issue
+        "I": 34,  # Feedback Note
+        "J": 13,  # Images Used
+        "K": 20,  # Scanned At
+    }
+    style_worksheet(ws, BATCH_EXCEL_HEADERS, rows_data, widths)
+
+    for idx, item in enumerate(history, start=1):
+        row_num = idx + 1
         desc_lines = max(2, (len(item["Item Description"]) // 55) + 2)
         ws.row_dimensions[row_num].height = min(140, desc_lines * 16)
 
-        for col_idx in range(1, len(EXCEL_HEADERS) + 1):
-            cell = ws.cell(row=row_num, column=col_idx)
-            cell.border = cell_border
-            if idx % 2 == 0:
-                cell.fill = zebra_fill
-            if col_idx in (1, 2, 6, 7):
-                cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
-            else:
-                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-
-    # Add Pending/Done dropdown in Form Status column so staff can track progress
     if history:
         status_dropdown = DataValidation(
             type="list", formula1='"Pending,Done"', allow_blank=False
@@ -203,24 +324,120 @@ def build_excel_bytes(history: list[dict]) -> bytes:
         ws.add_data_validation(status_dropdown)
         status_dropdown.add(f"F2:F{len(history) + 1}")
 
-    column_widths = {
-        "A": 9,   # Item #
-        "B": 14,  # SS Number
-        "C": 38,  # Product Name
-        "D": 48,  # Condition Grade
-        "E": 65,  # Item Description
-        "F": 15,  # Form Status
-        "G": 20,  # Scanned At
-    }
-    for col_letter, width in column_widths.items():
-        ws.column_dimensions[col_letter].width = width
+    buffer = BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
 
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:G{len(history) + 1}"
+
+def build_all_time_report_bytes(records: list[dict]) -> bytes:
+    """Creates a 2-tab All-Time Accuracy & Continuous Improvement Excel report."""
+    wb = openpyxl.Workbook()
+    ws_summary = wb.active
+    ws_summary.title = "Accuracy Summary"
+
+    total_items = len(records)
+    total_images = sum(int(r.get("Image Count", 1)) for r in records)
+    ready_count = sum(1 for r in records if r.get("Accuracy Rating") == "Ready as-is")
+    tweak_count = sum(1 for r in records if r.get("Accuracy Rating") == "Minor tweak")
+    inacc_count = sum(1 for r in records if r.get("Accuracy Rating") == "Inaccurate")
+    unrated_count = sum(
+        1 for r in records if r.get("Accuracy Rating", "Unrated") == "Unrated"
+    )
+    rated_total = ready_count + tweak_count + inacc_count
+
+    ready_pct = f"{(ready_count / rated_total * 100):.1f}%" if rated_total else "N/A"
+    usable_pct = (
+        f"{((ready_count + tweak_count) / rated_total * 100):.1f}%"
+        if rated_total
+        else "N/A"
+    )
+
+    summary_rows = [
+        ["Total Items Scanned (All-Time)", total_items],
+        ["Total Images Searched & Analyzed", total_images],
+        ["Total Rated Items", rated_total],
+        ["Unrated Items", unrated_count],
+        ["Ready as-is (100% Accurate)", ready_count],
+        ["Minor tweak Needed", tweak_count],
+        ["Inaccurate", inacc_count],
+        ["Exact Accuracy Rate (Ready as-is %)", ready_pct],
+        ["Usable Rate (Ready as-is + Minor tweak %)", usable_pct],
+    ]
+    style_worksheet(
+        ws_summary,
+        ["Metric", "Value"],
+        summary_rows,
+        {"A": 42, "B": 20},
+    )
+
+    ws_log = wb.create_sheet(title="All Scans & Feedback")
+    log_headers = [
+        "Scanned At",
+        "SS Number",
+        "Images Used",
+        "Product Name",
+        "Condition Grade",
+        "Accuracy Rating",
+        "Feedback Issue",
+        "Feedback Note",
+        "Item Description",
+    ]
+    log_rows = [
+        [
+            r.get("Timestamp", ""),
+            r.get("SS Number", ""),
+            r.get("Image Count", 1),
+            r.get("Product Name", ""),
+            r.get("Condition Grade", ""),
+            r.get("Accuracy Rating", "Unrated"),
+            r.get("Feedback Issue", "None"),
+            r.get("Feedback Note", ""),
+            r.get("Item Description", ""),
+        ]
+        for r in records
+    ]
+    style_worksheet(
+        ws_log,
+        log_headers,
+        log_rows,
+        {
+            "A": 20,
+            "B": 14,
+            "C": 13,
+            "D": 36,
+            "E": 44,
+            "F": 18,
+            "G": 24,
+            "H": 34,
+            "I": 60,
+        },
+    )
 
     buffer = BytesIO()
     wb.save(buffer)
     return buffer.getvalue()
+
+
+def update_item_feedback(
+    scan_id: str, rating: str, issue: str = "None", note: str = ""
+) -> None:
+    """Updates rating and feedback in both current session and persistent accuracy store."""
+    for item in st.session_state.get("scan_history", []):
+        if item.get("scan_id") == scan_id:
+            item["Accuracy Rating"] = rating
+            item["Feedback Issue"] = issue
+            item["Feedback Note"] = note.strip()
+            upsert_accuracy_record(item)
+            return
+
+    store = load_accuracy_store()
+    for rec in store["records"]:
+        if rec.get("scan_id") == scan_id:
+            rec["Accuracy Rating"] = rating
+            rec["Feedback Issue"] = issue
+            rec["Feedback Note"] = note.strip()
+            save_accuracy_store(store)
+            return
 
 
 st.set_page_config(page_title="Product Photo Scanner", layout="centered")
@@ -269,16 +486,23 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                 scanned = analyze_photos(clean_ss, photos, keys)
                 existing_ss = [row["SS Number"] for row in st.session_state["scan_history"]]
                 duplicate = clean_ss in existing_ss
+                scan_id = f"{clean_ss}_{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
 
                 row_record = {
+                    "scan_id": scan_id,
                     "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "SS Number": clean_ss,
                     "Product Name": scanned.product_name,
                     "Condition Grade": scanned.condition_grade,
                     "Item Description": scanned.item_description,
+                    "Image Count": len(photos),
+                    "Accuracy Rating": "Unrated",
+                    "Feedback Issue": "None",
+                    "Feedback Note": "",
                 }
                 st.session_state["scan_history"].append(row_record)
-                st.session_state["last_scan"] = (clean_ss, scanned, duplicate)
+                upsert_accuracy_record(row_record)
+                st.session_state["last_scan"] = (scan_id, clean_ss, scanned, duplicate)
                 st.session_state["scan_counter"] += 1
 
                 if keys.get("webhook_url"):
@@ -299,7 +523,7 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                 st.error(f"Scan failed: {exc}")
 
 if "last_scan" in st.session_state:
-    clean_ss, scanned, duplicate = st.session_state["last_scan"]
+    scan_id, clean_ss, scanned, duplicate = st.session_state["last_scan"]
     if duplicate:
         st.warning(
             f"Saved {clean_ss}, but note that {clean_ss} was already scanned earlier in this batch. "
@@ -308,7 +532,13 @@ if "last_scan" in st.session_state:
     else:
         st.success(f"Saved {clean_ss} to batch! Input boxes above are cleared and ready for the next item.")
 
-    with st.expander(f"View Last Scanned Item ({clean_ss}) — Individual Copy Boxes", expanded=True):
+    current_item = next(
+        (x for x in st.session_state["scan_history"] if x.get("scan_id") == scan_id),
+        None,
+    )
+    current_rating = current_item.get("Accuracy Rating", "Unrated") if current_item else "Unrated"
+
+    with st.expander(f"View Last Scanned Item ({clean_ss}) — Copy & Rate Accuracy", expanded=True):
         st.caption("SS Number")
         st.code(clean_ss, language=None)
 
@@ -321,6 +551,68 @@ if "last_scan" in st.session_state:
         st.caption("Item Description")
         st.code(scanned.item_description, language=None)
 
+        st.markdown("**Rate Description Accuracy (Feeds Continuous Improvement):**")
+        r_col1, r_col2, r_col3 = st.columns(3)
+        with r_col1:
+            if st.button(
+                "✅ Ready as-is",
+                key=f"rate_ready_{scan_id}",
+                type="primary" if current_rating == "Ready as-is" else "secondary",
+                width="stretch",
+            ):
+                update_item_feedback(scan_id, "Ready as-is", "None", "")
+                st.rerun()
+        with r_col2:
+            if st.button(
+                "✏️ Minor tweak",
+                key=f"rate_tweak_{scan_id}",
+                type="primary" if current_rating == "Minor tweak" else "secondary",
+                width="stretch",
+            ):
+                update_item_feedback(
+                    scan_id,
+                    "Minor tweak",
+                    current_item.get("Feedback Issue", "None") if current_item else "None",
+                    current_item.get("Feedback Note", "") if current_item else "",
+                )
+                st.rerun()
+        with r_col3:
+            if st.button(
+                "❌ Inaccurate",
+                key=f"rate_inacc_{scan_id}",
+                type="primary" if current_rating == "Inaccurate" else "secondary",
+                width="stretch",
+            ):
+                update_item_feedback(
+                    scan_id,
+                    "Inaccurate",
+                    current_item.get("Feedback Issue", "None") if current_item else "None",
+                    current_item.get("Feedback Note", "") if current_item else "",
+                )
+                st.rerun()
+
+        if current_rating == "Ready as-is":
+            st.caption("Current rating: **✅ Ready as-is**")
+        elif current_rating in ("Minor tweak", "Inaccurate"):
+            st.caption(f"Current rating: **{current_rating}** — Tell the AI what to improve next time:")
+            existing_issue = current_item.get("Feedback Issue", "None") if current_item else "None"
+            issue_idx = ISSUE_CATEGORIES.index(existing_issue) if existing_issue in ISSUE_CATEGORIES else 0
+            chosen_issue = st.selectbox(
+                "What needed fixing?",
+                ISSUE_CATEGORIES,
+                index=issue_idx,
+                key=f"issue_select_{scan_id}",
+            )
+            note_text = st.text_input(
+                "Quick correction note (optional — automatically guides future scans)",
+                value=current_item.get("Feedback Note", "") if current_item else "",
+                placeholder="e.g. Missed scratch on back corner, or brand was Anker not generic",
+                key=f"note_input_{scan_id}",
+            )
+            if st.button("Save Feedback Note", key=f"save_note_{scan_id}"):
+                update_item_feedback(scan_id, current_rating, chosen_issue, note_text)
+                st.success("Feedback saved! Future scans will learn from this note.")
+
 if st.session_state["scan_history"]:
     st.divider()
     total = len(st.session_state["scan_history"])
@@ -328,7 +620,7 @@ if st.session_state["scan_history"]:
 
     st.download_button(
         label=f"Download Bulk Excel Sheet ({total} Items)",
-        data=build_excel_bytes(st.session_state["scan_history"]),
+        data=build_batch_excel_bytes(st.session_state["scan_history"]),
         file_name=f"scanned_items_batch_{total}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
@@ -339,8 +631,10 @@ if st.session_state["scan_history"]:
         {
             "#": i,
             "SS Number": r["SS Number"],
+            "Images": r.get("Image Count", 1),
             "Product Name": r["Product Name"],
             "Condition Grade": r["Condition Grade"],
+            "Accuracy": r.get("Accuracy Rating", "Unrated"),
             "Item Description": r["Item Description"],
         }
         for i, r in enumerate(st.session_state["scan_history"], start=1)
@@ -350,7 +644,12 @@ if st.session_state["scan_history"]:
     col1, col2 = st.columns(2)
     with col1:
         if st.button("Undo Last Item", width="stretch"):
-            st.session_state["scan_history"].pop()
+            removed = st.session_state["scan_history"].pop()
+            store = load_accuracy_store()
+            store["records"] = [
+                r for r in store["records"] if r.get("scan_id") != removed.get("scan_id")
+            ]
+            save_accuracy_store(store)
             st.session_state.pop("last_scan", None)
             st.rerun()
     with col2:
@@ -358,3 +657,72 @@ if st.session_state["scan_history"]:
             st.session_state["scan_history"] = []
             st.session_state.pop("last_scan", None)
             st.rerun()
+
+# --- Overall Search Accuracy & Continuous Improvement Tracker ---
+st.divider()
+store = load_accuracy_store()
+all_records = store.get("records", [])
+
+with st.expander("📊 Overall App Search Accuracy & Continuous Improvement Tracker", expanded=True):
+    total_items_all = len(all_records)
+    total_images_all = sum(int(r.get("Image Count", 1)) for r in all_records)
+    ready_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Ready as-is")
+    tweak_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Minor tweak")
+    inacc_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Inaccurate")
+    rated_all = ready_all + tweak_all + inacc_all
+
+    exact_acc_str = f"{(ready_all / rated_all * 100):.0f}%" if rated_all else "—"
+    usable_acc_str = (
+        f"{((ready_all + tweak_all) / rated_all * 100):.0f}%" if rated_all else "—"
+    )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Items Scanned", total_items_all)
+    m2.metric("Images Searched", total_images_all)
+    m3.metric("Ready As-Is %", exact_acc_str, help="Percentage of rated items needing zero edits")
+    m4.metric("Usable Rate %", usable_acc_str, help="Ready as-is + Minor tweak combined")
+
+    st.caption(
+        f"Breakdown of {rated_all} rated scan(s): "
+        f"**✅ Ready as-is:** {ready_all} · "
+        f"**✏️ Minor tweak:** {tweak_all} · "
+        f"**❌ Inaccurate:** {inacc_all} · "
+        f"**⏳ Unrated:** {total_items_all - rated_all}"
+    )
+
+    # Breakdown of flagged issue categories to spot patterns
+    issue_counts: dict[str, int] = {}
+    for r in all_records:
+        iss = r.get("Feedback Issue", "None")
+        if iss and iss != "None":
+            issue_counts[iss] = issue_counts.get(iss, 0) + 1
+    if issue_counts:
+        sorted_issues = sorted(issue_counts.items(), key=lambda x: x[1], reverse=True)
+        summary_issues = ", ".join(f"{k} ({v})" for k, v in sorted_issues)
+        st.caption(f"**Top Flagged Issues:** {summary_issues}")
+
+    # Continuous Improvement Controls
+    st.markdown("**🧠 Continuous Improvement: Custom Warehouse AI Rules**")
+    st.caption(
+        "Any rules written below—plus recent staff feedback notes—are automatically sent to Gemini on every future scan."
+    )
+    updated_rules = st.text_area(
+        "Permanent AI Instructions",
+        value=store.get("custom_rules", ""),
+        placeholder="e.g.\n- Always check box labels for exact model numbers and storage capacity.\n- Mention whether a UK plug or power cable is visible in the photos.",
+        height=95,
+        label_visibility="collapsed",
+    )
+    if st.button("Save AI Rules", width="stretch"):
+        store["custom_rules"] = updated_rules
+        save_accuracy_store(store)
+        st.success("AI rules updated! All future scans will follow these instructions.")
+
+    if all_records:
+        st.download_button(
+            label="Download Full All-Time Accuracy Report (.xlsx)",
+            data=build_all_time_report_bytes(all_records),
+            file_name="sandsco_all_time_accuracy_report.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+        )
