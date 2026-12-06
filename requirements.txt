@@ -3,6 +3,4 @@ google-genai
 pydantic
 requests
 openpyxl
-rembg
-onnxruntime
 Pillow
