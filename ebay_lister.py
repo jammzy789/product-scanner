@@ -8,7 +8,9 @@ from io import BytesIO
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
+from rembg import new_session, remove
 import requests
 import streamlit as st
 from google import genai
@@ -61,6 +63,12 @@ class EbayListingDraft(BaseModel):
     price_rationale: str = Field(
         description="One-sentence explanation of how the price was estimated based on retail/comparable listings and condition"
     )
+
+
+@st.cache_resource
+def get_rembg_session():
+    """Loads the lightweight background-removal model once and caches it."""
+    return new_session("u2netp")
 
 
 def get_api_keys() -> dict:
@@ -176,43 +184,38 @@ def generate_ebay_listing(
     return EbayListingDraft.model_validate_json(response.text)
 
 
-def generate_ebay_main_image(
-    primary_bytes: bytes, mime_type: str, item_name: str, keys: dict
+def create_ebay_main_image(
+    primary_bytes: bytes, canvas_size: int = 1200, fill_ratio: float = 0.82
 ) -> bytes:
-    """Creates a 1:1 eBay-ready main product image preserving exact product design and condition."""
-    client = genai.Client(api_key=keys["gemini"])
+    """Removes the background for free and centers the product on a 1:1 white square."""
+    src_img = Image.open(BytesIO(primary_bytes))
+    src_img = ImageOps.exif_transpose(src_img).convert("RGBA")
 
-    prompt = (
-        f"Create a clean, high-converting 1:1 square eBay main listing photo of this exact product ({item_name}) "
-        "using the uploaded photo as the strict visual reference.\n"
-        "CRITICAL RULES:\n"
-        "- Preserve the EXACT product design, shape, proportions, logos, text/labels, colour, and included accessories.\n"
-        "- Preserve the ACTUAL physical condition of the product honestly — do NOT erase, airbrush, or hide any real scratches, scuffs, dents, wear, or missing parts.\n"
-        "- Remove the cluttered background, warehouse surfaces, hands, price stickers, or stray background objects.\n"
-        "- Place the product centered with balanced margins on a clean, pure white studio background (#FFFFFF) with soft, even commercial product lighting and a subtle natural contact shadow.\n"
-        "- Do NOT add any promotional badges, text overlays, borders, or watermarks.\n"
-        "- Output in a 1:1 square aspect ratio."
-    )
+    cutout = remove(src_img, session=get_rembg_session())
 
-    config_kwargs: dict = {"response_modalities": ["IMAGE"]}
-    if hasattr(types, "ImageConfig"):
-        config_kwargs["image_config"] = types.ImageConfig(aspect_ratio="1:1")
+    # Trim transparent edges so off-center photos get centered cleanly
+    bbox = cutout.getbbox()
+    if bbox:
+        cutout = cutout.crop(bbox)
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash-image",
-        contents=[
-            types.Part.from_bytes(data=primary_bytes, mime_type=mime_type),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(**config_kwargs),
-    )
+    # Scale product proportionally to fill ~82% of the 1:1 square with clean white margins
+    max_product_dim = int(canvas_size * fill_ratio)
+    w, h = cutout.size
+    if w > 0 and h > 0:
+        scale = max_product_dim / max(w, h)
+        new_w = max(1, int(w * scale))
+        new_h = max(1, int(h * scale))
+        cutout = cutout.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-    for candidate in response.candidates or []:
-        for part in candidate.content.parts or []:
-            if part.inline_data and part.inline_data.data:
-                return part.inline_data.data
+    # Paste onto a pure white 1:1 square background
+    canvas = Image.new("RGB", (canvas_size, canvas_size), (255, 255, 255))
+    offset_x = (canvas_size - cutout.width) // 2
+    offset_y = (canvas_size - cutout.height) // 2
+    canvas.paste(cutout, (offset_x, offset_y), cutout)
 
-    raise RuntimeError("No image was returned by the image generation model.")
+    out_buf = BytesIO()
+    canvas.save(out_buf, format="PNG")
+    return out_buf.getvalue()
 
 
 def format_specifics_text(specifics: list[dict]) -> str:
@@ -360,20 +363,17 @@ if st.button("Generate eBay Listing & 1:1 Main Photo", type="primary", width="st
     elif not photos:
         st.error("Please upload at least one product photo.")
     else:
-        with st.spinner(f"Analyzing {clean_ss}, pricing comps, and creating 1:1 eBay main image..."):
+        with st.spinner(f"Analyzing {clean_ss}, pricing comps, and creating 1:1 white-background image..."):
             try:
                 listing = generate_ebay_listing(clean_ss, photos, keys)
 
                 primary_bytes = photos[0].getvalue()
-                primary_mime = photos[0].type or "image/jpeg"
-                st.session_state["ebay_source_photos"][clean_ss] = (primary_bytes, primary_mime)
+                st.session_state["ebay_source_photos"][clean_ss] = primary_bytes
 
                 main_image_bytes = None
                 image_error = None
                 try:
-                    main_image_bytes = generate_ebay_main_image(
-                        primary_bytes, primary_mime, listing.item_name, keys
-                    )
+                    main_image_bytes = create_ebay_main_image(primary_bytes)
                     st.session_state["ebay_images"][clean_ss] = main_image_bytes
                 except Exception as img_exc:
                     image_error = str(img_exc)
@@ -441,41 +441,28 @@ if "last_ebay_scan" in st.session_state:
         st.success(f"eBay listing ready for {clean_ss}! Inputs cleared for the next item.")
 
     if image_error:
-        st.warning(f"Listing text succeeded, but 1:1 image generation failed: {image_error}")
+        st.warning(f"Listing text succeeded, but 1:1 image cutout failed: {image_error}")
 
     with st.expander(f"eBay Listing & 1:1 Main Image ({clean_ss})", expanded=True):
         gen_img = st.session_state["ebay_images"].get(clean_ss)
         src_photo = st.session_state["ebay_source_photos"].get(clean_ss)
 
         if gen_img and src_photo:
-            st.markdown("**1:1 eBay Main Image (Verify Condition & Design Match)**")
+            st.markdown("**1:1 eBay Main Image (Pure White Square)**")
             img_col1, img_col2 = st.columns(2)
             with img_col1:
-                st.image(src_photo[0], caption="Original Photo 1", width="stretch")
+                st.image(src_photo, caption="Original Photo 1", width="stretch")
             with img_col2:
                 st.image(gen_img, caption=f"{clean_ss}_ebay_main.png (1:1)", width="stretch")
 
-            dl_col, regen_col = st.columns(2)
-            with dl_col:
-                st.download_button(
-                    label=f"Download {clean_ss}_ebay_main.png",
-                    data=gen_img,
-                    file_name=f"{clean_ss}_ebay_main.png",
-                    mime="image/png",
-                    type="primary",
-                    width="stretch",
-                )
-            with regen_col:
-                if st.button("Regenerate 1:1 Image", key=f"regen_{clean_ss}", width="stretch"):
-                    with st.spinner("Regenerating 1:1 main image..."):
-                        try:
-                            new_img = generate_ebay_main_image(
-                                src_photo[0], src_photo[1], listing.item_name, keys
-                            )
-                            st.session_state["ebay_images"][clean_ss] = new_img
-                            st.rerun()
-                        except Exception as regen_exc:
-                            st.error(f"Regeneration failed: {regen_exc}")
+            st.download_button(
+                label=f"Download {clean_ss}_ebay_main.png",
+                data=gen_img,
+                file_name=f"{clean_ss}_ebay_main.png",
+                mime="image/png",
+                type="primary",
+                width="stretch",
+            )
 
         st.divider()
 
