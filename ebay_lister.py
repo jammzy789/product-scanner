@@ -67,8 +67,8 @@ class EbayListingDraft(BaseModel):
 
 @st.cache_resource
 def get_rembg_session():
-    """Loads the high-accuracy general product cutout model and caches it."""
-    return new_session("isnet-general-use")
+    """Loads the modern BiRefNet AI cutout model once and caches it."""
+    return new_session("birefnet-general-lite")
 
 
 def get_api_keys() -> dict:
@@ -190,15 +190,15 @@ def create_ebay_main_image(
     canvas_size: int = 1200,
     fill_ratio: float = 0.84,
 ) -> bytes:
-    """Creates a 1:1 white-framed eBay main image with high-accuracy background removal or full-photo framing."""
+    """Creates a 1:1 white-framed eBay main image using BiRefNet AI background removal or full-photo framing."""
     src_img = Image.open(BytesIO(primary_bytes))
     src_img = ImageOps.exif_transpose(src_img).convert("RGBA")
 
     if remove_bg:
         cutout = remove(src_img, session=get_rembg_session())
-        # Clean faint background haze while keeping solid product edges crisp
+        # Remove faint semi-transparent background smudges while keeping solid product edges crisp
         r, g, b, a = cutout.split()
-        a = a.point(lambda p: 0 if p < 30 else (255 if p > 225 else p))
+        a = a.point(lambda p: 0 if p < 115 else (255 if p > 210 else p))
         cutout = Image.merge("RGBA", (r, g, b, a))
 
         bbox = cutout.getbbox()
