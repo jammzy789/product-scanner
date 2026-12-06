@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from io import BytesIO
 from typing import Literal
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -16,6 +17,9 @@ from pydantic import BaseModel, Field
 
 KEYS_FILE = "keys.json"
 ACCURACY_LOG_FILE = "accuracy_log.json"
+DEFAULT_FORM_VIEW_URL = (
+    "https://docs.google.com/forms/d/1l2QtJYdslAa-c2q6lIKJK9zXWKsLYEU9XETcT7xD218/viewform"
+)
 
 ConditionChoice = Literal[
     "A+ (New / Sealed) – Brand new, unopened, no use",
@@ -27,6 +31,7 @@ ConditionChoice = Literal[
 
 BATCH_EXCEL_HEADERS = [
     "Item #",
+    "Google Form Link",
     "SS Number",
     "Product Name",
     "Condition Grade",
@@ -66,7 +71,7 @@ class ScannedProduct(BaseModel):
 
 
 def get_api_keys() -> dict:
-    """Loads keys from Streamlit Cloud Secrets first, falling back to local keys.json."""
+    """Loads keys and optional form template URL from Streamlit Cloud Secrets or local keys.json."""
     keys = {}
     try:
         if "GEMINI_API_KEY" in st.secrets:
@@ -75,6 +80,7 @@ def get_api_keys() -> dict:
             keys["imgbb"] = st.secrets["IMGBB_API_KEY"]
             keys["webhook_url"] = st.secrets.get("WEBHOOK_URL", "")
             keys["webhook_secret"] = st.secrets.get("WEBHOOK_SECRET", "")
+            keys["prefill_template_url"] = st.secrets.get("PREFILL_TEMPLATE_URL", "")
             return keys
     except Exception:
         pass
@@ -89,7 +95,7 @@ def get_api_keys() -> dict:
 
 
 def load_accuracy_store() -> dict:
-    """Loads persistent all-time scan metrics, feedback history, and custom AI rules."""
+    """Loads persistent all-time scan metrics, feedback history, custom rules, and form template."""
     if os.path.exists(ACCURACY_LOG_FILE):
         try:
             with open(ACCURACY_LOG_FILE, "r", encoding="utf-8") as f:
@@ -97,10 +103,11 @@ def load_accuracy_store() -> dict:
                 if isinstance(data, dict):
                     data.setdefault("records", [])
                     data.setdefault("custom_rules", "")
+                    data.setdefault("prefill_template_url", "")
                     return data
         except Exception:
             pass
-    return {"records": [], "custom_rules": ""}
+    return {"records": [], "custom_rules": "", "prefill_template_url": ""}
 
 
 def save_accuracy_store(store: dict) -> None:
@@ -109,6 +116,70 @@ def save_accuracy_store(store: dict) -> None:
             json.dump(store, f, indent=2)
     except Exception:
         pass
+
+
+def get_active_prefill_template(keys: dict, store: dict) -> str:
+    return (
+        keys.get("prefill_template_url", "").strip()
+        or store.get("prefill_template_url", "").strip()
+    )
+
+
+def parse_prefill_template(template_url: str) -> dict | None:
+    """Extracts the base Google Form URL and entry IDs from a sample pre-filled link."""
+    url = template_url.strip()
+    if not url or "docs.google.com/forms" not in url:
+        return None
+
+    parsed = urlparse(url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    params = parse_qs(parsed.query)
+
+    mapping: dict[str, str] = {"base_url": base_url}
+    grade_markers = (
+        "A+",
+        "A-",
+        "NEWSEALED",
+        "OPENBUTUNUSED",
+        "VERYGOOD",
+        "USEDFAIR",
+        "FAULTYPARTS",
+    )
+
+    for key, values in params.items():
+        if not key.startswith("entry.") or not values:
+            continue
+        norm_val = re.sub(r"[^A-Z0-9+-]", "", values[0].upper())
+        if "TESTSS" in norm_val:
+            mapping["ss"] = key
+        elif "TESTNAME" in norm_val:
+            mapping["name"] = key
+        elif "TESTDESC" in norm_val:
+            mapping["desc"] = key
+        elif any(marker in norm_val for marker in grade_markers):
+            mapping["grade"] = key
+
+    if len(mapping) <= 1:
+        return None
+    return mapping
+
+
+def build_prefilled_form_url(item: dict, mapping: dict | None) -> str:
+    """Builds a clickable Google Form URL pre-populated with the scanned item's fields."""
+    if not mapping:
+        return DEFAULT_FORM_VIEW_URL
+
+    query_pairs = [("usp", "pp_url")]
+    if mapping.get("ss"):
+        query_pairs.append((mapping["ss"], item.get("SS Number", "")))
+    if mapping.get("name"):
+        query_pairs.append((mapping["name"], item.get("Product Name", "")))
+    if mapping.get("grade"):
+        query_pairs.append((mapping["grade"], item.get("Condition Grade", "")))
+    if mapping.get("desc"):
+        query_pairs.append((mapping["desc"], item.get("Item Description", "")))
+
+    return f"{mapping['base_url']}?{urlencode(query_pairs)}"
 
 
 def upsert_accuracy_record(record: dict) -> None:
@@ -274,15 +345,17 @@ def style_worksheet(ws, headers: list[str], rows_data: list[list], widths: dict)
         ws.auto_filter.ref = f"A1:{last_col}{len(rows_data) + 1}"
 
 
-def build_batch_excel_bytes(history: list[dict]) -> bytes:
-    """Creates a formatted Excel workbook for bulk form filling + accuracy log."""
+def build_batch_excel_bytes(history: list[dict], form_mapping: dict | None) -> bytes:
+    """Creates a formatted Excel workbook with clickable Pre-Filled Google Form links."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Bulk Form Queue"
 
+    link_label = "Open Pre-Filled Form" if form_mapping else "Open Form (Setup Needed)"
     rows_data = [
         [
             idx,
+            link_label,
             item["SS Number"],
             item["Product Name"],
             item["Condition Grade"],
@@ -299,30 +372,37 @@ def build_batch_excel_bytes(history: list[dict]) -> bytes:
 
     widths = {
         "A": 9,   # Item #
-        "B": 14,  # SS Number
-        "C": 36,  # Product Name
-        "D": 46,  # Condition Grade
-        "E": 62,  # Item Description
-        "F": 15,  # Form Status
-        "G": 18,  # Accuracy Rating
-        "H": 24,  # Feedback Issue
-        "I": 34,  # Feedback Note
-        "J": 13,  # Images Used
-        "K": 20,  # Scanned At
+        "B": 23,  # Google Form Link
+        "C": 14,  # SS Number
+        "D": 36,  # Product Name
+        "E": 46,  # Condition Grade
+        "F": 62,  # Item Description
+        "G": 15,  # Form Status
+        "H": 18,  # Accuracy Rating
+        "I": 24,  # Feedback Issue
+        "J": 34,  # Feedback Note
+        "K": 13,  # Images Used
+        "L": 20,  # Scanned At
     }
     style_worksheet(ws, BATCH_EXCEL_HEADERS, rows_data, widths)
 
+    link_font = Font(color="0563C1", underline="single", bold=True)
     for idx, item in enumerate(history, start=1):
         row_num = idx + 1
         desc_lines = max(2, (len(item["Item Description"]) // 55) + 2)
         ws.row_dimensions[row_num].height = min(140, desc_lines * 16)
+
+        link_cell = ws.cell(row=row_num, column=2)
+        link_cell.hyperlink = build_prefilled_form_url(item, form_mapping)
+        link_cell.font = link_font
+        link_cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
 
     if history:
         status_dropdown = DataValidation(
             type="list", formula1='"Pending,Done"', allow_blank=False
         )
         ws.add_data_validation(status_dropdown)
-        status_dropdown.add(f"F2:F{len(history) + 1}")
+        status_dropdown.add(f"G2:G{len(history) + 1}")
 
     buffer = BytesIO()
     wb.save(buffer)
@@ -444,13 +524,20 @@ st.set_page_config(page_title="Product Photo Scanner", layout="centered")
 st.title("Product Photo Scanner")
 
 keys = get_api_keys()
+store = load_accuracy_store()
+active_template = get_active_prefill_template(keys, store)
+form_mapping = parse_prefill_template(active_template)
+
 if "scan_history" not in st.session_state:
     st.session_state["scan_history"] = []
 if "scan_counter" not in st.session_state:
     st.session_state["scan_counter"] = 0
 
 batch_count = len(st.session_state["scan_history"])
-st.caption(f"Current Bulk Batch: **{batch_count}** item(s) ready for Excel export")
+form_badge = "Pre-Fill Form Connected ✅" if form_mapping else "Pre-Fill Form Not Connected Yet"
+st.caption(
+    f"Current Bulk Batch: **{batch_count}** item(s) ready · **{form_badge}**"
+)
 
 counter = st.session_state["scan_counter"]
 ss_input = st.text_input(
@@ -538,7 +625,15 @@ if "last_scan" in st.session_state:
     )
     current_rating = current_item.get("Accuracy Rating", "Unrated") if current_item else "Unrated"
 
-    with st.expander(f"View Last Scanned Item ({clean_ss}) — Copy & Rate Accuracy", expanded=True):
+    with st.expander(f"View Last Scanned Item ({clean_ss}) — Open Pre-Filled Form & Rate", expanded=True):
+        if current_item and form_mapping:
+            st.link_button(
+                f"🚀 Open Pre-Filled Google Form for {clean_ss}",
+                url=build_prefilled_form_url(current_item, form_mapping),
+                type="primary",
+                width="stretch",
+            )
+
         st.caption("SS Number")
         st.code(clean_ss, language=None)
 
@@ -618,9 +713,14 @@ if st.session_state["scan_history"]:
     total = len(st.session_state["scan_history"])
     st.subheader(f"Bulk Batch Ready for Forms ({total} Items)")
 
+    if not form_mapping:
+        st.info(
+            "Connect your Google Form in the 'Google Form Pre-Fill Setup' box below so every row in your Excel download has a one-click pre-filled form link."
+        )
+
     st.download_button(
-        label=f"Download Bulk Excel Sheet ({total} Items)",
-        data=build_batch_excel_bytes(st.session_state["scan_history"]),
+        label=f"Download Bulk Excel Sheet with Pre-Filled Form Links ({total} Items)",
+        data=build_batch_excel_bytes(st.session_state["scan_history"], form_mapping),
         file_name=f"scanned_items_batch_{total}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
@@ -630,8 +730,8 @@ if st.session_state["scan_history"]:
     display_rows = [
         {
             "#": i,
+            "Open Form": build_prefilled_form_url(r, form_mapping),
             "SS Number": r["SS Number"],
-            "Images": r.get("Image Count", 1),
             "Product Name": r["Product Name"],
             "Condition Grade": r["Condition Grade"],
             "Accuracy": r.get("Accuracy Rating", "Unrated"),
@@ -639,7 +739,17 @@ if st.session_state["scan_history"]:
         }
         for i, r in enumerate(st.session_state["scan_history"], start=1)
     ]
-    st.dataframe(display_rows, width="stretch", hide_index=True)
+    st.dataframe(
+        display_rows,
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "Open Form": st.column_config.LinkColumn(
+                "Google Form",
+                display_text="Open Pre-Filled Form",
+            )
+        },
+    )
 
     col1, col2 = st.columns(2)
     with col1:
@@ -658,8 +768,48 @@ if st.session_state["scan_history"]:
             st.session_state.pop("last_scan", None)
             st.rerun()
 
-# --- Overall Search Accuracy & Continuous Improvement Tracker ---
+# --- One-Time Google Form Pre-Fill Connector ---
 st.divider()
+with st.expander("🔗 Google Form Pre-Fill Setup (One-Time Connection)", expanded=not bool(form_mapping)):
+    st.markdown(
+        """
+        1. Open your Google Form in edit mode and click the **three dots (`⋮`)** in the top-right corner → **Get pre-filled link**.
+        2. Type **`TESTSS`** for SS Number, **`TESTNAME`** for Product Name, pick **`A+ (New / Sealed) – Brand new, unopened, no use`** for Condition Grade, and type **`TESTDESC`** for Item Description.
+        3. Click **Get link** at the bottom → **Copy link**, paste it below, and click **Save Form Link**.
+        """
+    )
+    template_input = st.text_input(
+        "Sample Pre-Filled Google Form Link",
+        value=active_template,
+        placeholder="https://docs.google.com/forms/d/e/.../viewform?usp=pp_url&entry.123=TESTSS...",
+    )
+    if st.button("Save Form Link", width="stretch"):
+        parsed_test = parse_prefill_template(template_input)
+        if not parsed_test:
+            st.error(
+                "Could not detect the test fields. Make sure you typed TESTSS, TESTNAME, A+, and TESTDESC before clicking 'Get link'."
+            )
+        else:
+            store = load_accuracy_store()
+            store["prefill_template_url"] = template_input.strip()
+            save_accuracy_store(store)
+            detected = [
+                label
+                for key, label in [
+                    ("ss", "SS Number"),
+                    ("name", "Product Name"),
+                    ("grade", "Condition Grade"),
+                    ("desc", "Item Description"),
+                ]
+                if key in parsed_test
+            ]
+            st.success(f"Connected! Detected fields: {', '.join(detected)}.")
+            st.caption(
+                "Tip: To keep this saved permanently even if Streamlit Cloud restarts, also add this line in Streamlit Secrets:"
+            )
+            st.code(f'PREFILL_TEMPLATE_URL = "{template_input.strip()}"', language="toml")
+
+# --- Overall Search Accuracy & Continuous Improvement Tracker ---
 store = load_accuracy_store()
 all_records = store.get("records", [])
 
@@ -690,7 +840,6 @@ with st.expander("📊 Overall App Search Accuracy & Continuous Improvement Trac
         f"**⏳ Unrated:** {total_items_all - rated_all}"
     )
 
-    # Breakdown of flagged issue categories to spot patterns
     issue_counts: dict[str, int] = {}
     for r in all_records:
         iss = r.get("Feedback Issue", "None")
@@ -701,7 +850,6 @@ with st.expander("📊 Overall App Search Accuracy & Continuous Improvement Trac
         summary_issues = ", ".join(f"{k} ({v})" for k, v in sorted_issues)
         st.caption(f"**Top Flagged Issues:** {summary_issues}")
 
-    # Continuous Improvement Controls
     st.markdown("**🧠 Continuous Improvement: Custom Warehouse AI Rules**")
     st.caption(
         "Any rules written below—plus recent staff feedback notes—are automatically sent to Gemini on every future scan."
