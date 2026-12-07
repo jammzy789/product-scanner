@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -9,6 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
+from PIL import Image, ImageOps
 import requests
 import streamlit as st
 from google import genai
@@ -75,12 +77,12 @@ def get_api_keys() -> dict:
     keys = {}
     try:
         if "GEMINI_API_KEY" in st.secrets:
-            keys["gemini"] = st.secrets["GEMINI_API_KEY"]
-            keys["serpapi"] = st.secrets["SERPAPI_API_KEY"]
-            keys["imgbb"] = st.secrets["IMGBB_API_KEY"]
-            keys["webhook_url"] = st.secrets.get("WEBHOOK_URL", "")
-            keys["webhook_secret"] = st.secrets.get("WEBHOOK_SECRET", "")
-            keys["prefill_template_url"] = st.secrets.get("PREFILL_TEMPLATE_URL", "")
+            keys["gemini"] = st.secrets["GEMINI_API_KEY"].strip()
+            keys["serpapi"] = st.secrets["SERPAPI_API_KEY"].strip()
+            keys["imgbb"] = st.secrets["IMGBB_API_KEY"].strip()
+            keys["webhook_url"] = st.secrets.get("WEBHOOK_URL", "").strip()
+            keys["webhook_secret"] = st.secrets.get("WEBHOOK_SECRET", "").strip()
+            keys["prefill_template_url"] = st.secrets.get("PREFILL_TEMPLATE_URL", "").strip()
             return keys
     except Exception:
         pass
@@ -238,14 +240,36 @@ def normalize_ss(raw_ss: str) -> str:
     return cleaned if cleaned.startswith("SS") else f"SS{cleaned}"
 
 
+def prepare_jpeg_bytes(image_bytes: bytes, max_dim: int = 1600) -> bytes:
+    """Converts and resizes Photo 1 to a clean JPEG so imgbb always accepts it quickly."""
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_dim, max_dim))
+            out = BytesIO()
+            img.save(out, format="JPEG", quality=85, optimize=True)
+            return out.getvalue()
+    except Exception:
+        return image_bytes
+
+
 def upload_temp_for_lens(image_bytes: bytes, imgbb_key: str) -> str:
+    clean_bytes = prepare_jpeg_bytes(image_bytes)
+    encoded_image = base64.b64encode(clean_bytes).decode("utf-8")
     resp = requests.post(
         "https://api.imgbb.com/1/upload",
-        params={"expiration": 600, "key": imgbb_key},
-        files={"image": image_bytes},
-        timeout=20,
+        params={"expiration": 600, "key": imgbb_key.strip()},
+        data={"image": encoded_image},
+        timeout=25,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        try:
+            err_detail = resp.json().get("error", {}).get("message", resp.text)
+        except Exception:
+            err_detail = resp.text
+        raise RuntimeError(f"imgbb upload failed ({resp.status_code}): {err_detail}")
     return resp.json()["data"]["url"]
 
 
@@ -256,11 +280,16 @@ def query_google_lens(public_image_url: str, serpapi_key: str) -> list[dict]:
             "engine": "google_lens",
             "url": public_image_url,
             "type": "visual_matches",
-            "api_key": serpapi_key,
+            "api_key": serpapi_key.strip(),
         },
         timeout=25,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        try:
+            err_detail = resp.json().get("error", resp.text)
+        except Exception:
+            err_detail = resp.text
+        raise RuntimeError(f"Google Lens search failed ({resp.status_code}): {err_detail}")
     return [
         {"title": m.get("title"), "source": m.get("source")}
         for m in resp.json().get("visual_matches", [])[:8]
