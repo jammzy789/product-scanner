@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import re
@@ -78,8 +77,8 @@ def get_api_keys() -> dict:
     try:
         if "GEMINI_API_KEY" in st.secrets:
             keys["gemini"] = st.secrets["GEMINI_API_KEY"].strip()
-            keys["serpapi"] = st.secrets["SERPAPI_API_KEY"].strip()
-            keys["imgbb"] = st.secrets["IMGBB_API_KEY"].strip()
+            keys["serpapi"] = st.secrets.get("SERPAPI_API_KEY", "").strip()
+            keys["imgbb"] = st.secrets.get("IMGBB_API_KEY", "").strip()
             keys["webhook_url"] = st.secrets.get("WEBHOOK_URL", "").strip()
             keys["webhook_secret"] = st.secrets.get("WEBHOOK_SECRET", "").strip()
             keys["prefill_template_url"] = st.secrets.get("PREFILL_TEMPLATE_URL", "").strip()
@@ -241,7 +240,7 @@ def normalize_ss(raw_ss: str) -> str:
 
 
 def prepare_jpeg_bytes(image_bytes: bytes, max_dim: int = 1600) -> bytes:
-    """Converts and resizes Photo 1 to a clean JPEG so imgbb always accepts it quickly."""
+    """Converts and resizes Photo 1 to a clean JPEG for fast, reliable hosting."""
     try:
         with Image.open(BytesIO(image_bytes)) as img:
             img = ImageOps.exif_transpose(img)
@@ -255,53 +254,75 @@ def prepare_jpeg_bytes(image_bytes: bytes, max_dim: int = 1600) -> bytes:
         return image_bytes
 
 
-def upload_temp_for_lens(image_bytes: bytes, imgbb_key: str) -> str:
+def upload_temp_for_lens(image_bytes: bytes, imgbb_key: str) -> str | None:
+    """Uploads Photo 1 to imgbb, falling back to 1-hour Litterbox hosting if imgbb fails."""
     clean_bytes = prepare_jpeg_bytes(image_bytes)
-    encoded_image = base64.b64encode(clean_bytes).decode("utf-8")
-    resp = requests.post(
-        "https://api.imgbb.com/1/upload",
-        params={"expiration": 600, "key": imgbb_key.strip()},
-        data={"image": encoded_image},
-        timeout=25,
-    )
-    if not resp.ok:
+
+    # 1. Primary temporary host: imgbb (10-minute expiration)
+    if imgbb_key:
         try:
-            err_detail = resp.json().get("error", {}).get("message", resp.text)
+            resp = requests.post(
+                "https://api.imgbb.com/1/upload",
+                params={"expiration": 600, "key": imgbb_key.strip()},
+                files={"image": ("photo.jpg", clean_bytes, "image/jpeg")},
+                timeout=20,
+            )
+            if resp.ok:
+                data = resp.json()
+                if data.get("data", {}).get("url"):
+                    return data["data"]["url"]
         except Exception:
-            err_detail = resp.text
-        raise RuntimeError(f"imgbb upload failed ({resp.status_code}): {err_detail}")
-    return resp.json()["data"]["url"]
+            pass
+
+    # 2. Automatic backup temporary host: Litterbox (1-hour expiration, no key required)
+    try:
+        resp2 = requests.post(
+            "https://litterbox.catbox.moe/resources/internals/api.php",
+            data={"reqtype": "fileupload", "time": "1h"},
+            files={"fileToUpload": ("photo.jpg", clean_bytes, "image/jpeg")},
+            timeout=20,
+        )
+        text_url = resp2.text.strip()
+        if resp2.ok and text_url.startswith("https://"):
+            return text_url
+    except Exception:
+        pass
+
+    return None
 
 
-def query_google_lens(public_image_url: str, serpapi_key: str) -> list[dict]:
-    resp = requests.get(
-        "https://serpapi.com/search",
-        params={
-            "engine": "google_lens",
-            "url": public_image_url,
-            "type": "visual_matches",
-            "api_key": serpapi_key.strip(),
-        },
-        timeout=25,
-    )
-    if not resp.ok:
-        try:
-            err_detail = resp.json().get("error", resp.text)
-        except Exception:
-            err_detail = resp.text
-        raise RuntimeError(f"Google Lens search failed ({resp.status_code}): {err_detail}")
-    return [
-        {"title": m.get("title"), "source": m.get("source")}
-        for m in resp.json().get("visual_matches", [])[:8]
-    ]
+def query_google_lens(public_image_url: str | None, serpapi_key: str) -> tuple[list[dict], bool]:
+    """Queries Google Lens via SerpApi; returns (matches, success_flag) without crashing."""
+    if not public_image_url or not serpapi_key:
+        return [], False
+    try:
+        resp = requests.get(
+            "https://serpapi.com/search",
+            params={
+                "engine": "google_lens",
+                "url": public_image_url,
+                "type": "visual_matches",
+                "api_key": serpapi_key.strip(),
+            },
+            timeout=25,
+        )
+        if not resp.ok:
+            return [], False
+        matches = [
+            {"title": m.get("title"), "source": m.get("source")}
+            for m in resp.json().get("visual_matches", [])[:8]
+        ]
+        return matches, True
+    except Exception:
+        return [], False
 
 
 def analyze_photos(
     ss_number: str, uploaded_files: list, keys: dict
-) -> ScannedProduct:
+) -> tuple[ScannedProduct, bool]:
     primary_bytes = uploaded_files[0].getvalue()
-    temp_url = upload_temp_for_lens(primary_bytes, keys["imgbb"])
-    lens_matches = query_google_lens(temp_url, keys["serpapi"])
+    temp_url = upload_temp_for_lens(primary_bytes, keys.get("imgbb", ""))
+    lens_matches, lens_used = query_google_lens(temp_url, keys.get("serpapi", ""))
     improvement_notes = build_continuous_improvement_context()
 
     contents: list[str | types.Part] = []
@@ -310,15 +331,20 @@ def analyze_photos(
         contents.append(f"Photo {idx} ({role}):")
         contents.append(types.Part.from_bytes(data=f.getvalue(), mime_type=f.type))
 
+    lens_section = (
+        f"Google Lens visual matches for Photo 1:\n{lens_matches}"
+        if lens_used
+        else "Google Lens matches unavailable for this item — identify the exact brand, model, and specs directly from the uploaded photos and labels."
+    )
+
     contents.append(
         f"""
         You are identifying warehouse resale inventory for SKU {ss_number}.
 
-        Google Lens visual matches for Photo 1:
-        {lens_matches}
+        {lens_section}
 
         Instructions:
-        - product_name: Combine the Google Lens matches with any brand, model number, or size visible in the photos to write an accurate, buyer-ready product name.
+        - product_name: Combine any visual matches with brand, model number, or size visible in the photos to write an accurate, buyer-ready product name.
         - condition_grade: Inspect ALL photos for factory seals, open packaging, scratches, dents, or missing parts. Pick the exact grade matching the worst verified flaw.
         - item_description: Write a clear, concise description ready to paste into the listing form (key specs, colour/size, what is included, and any visible marks or 'Working condition unconfirmed' if electronic and untested).
         {improvement_notes}
@@ -335,7 +361,7 @@ def analyze_photos(
             temperature=0.1,
         ),
     )
-    return ScannedProduct.model_validate_json(response.text)
+    return ScannedProduct.model_validate_json(response.text), lens_used
 
 
 def style_worksheet(ws, headers: list[str], rows_data: list[list], widths: dict) -> None:
@@ -590,8 +616,8 @@ if photos:
 
 if st.button("Scan Photos", type="primary", width="stretch"):
     clean_ss = normalize_ss(ss_input)
-    if not (keys.get("gemini") and keys.get("serpapi") and keys.get("imgbb")):
-        st.error("API keys are missing. Please add them in Streamlit Cloud Secrets.")
+    if not keys.get("gemini"):
+        st.error("GEMINI_API_KEY is missing. Please add it in Streamlit Cloud Secrets.")
     elif not clean_ss:
         st.error("Please enter an SS number first.")
     elif not photos:
@@ -599,7 +625,7 @@ if st.button("Scan Photos", type="primary", width="stretch"):
     else:
         with st.spinner(f"Scanning {clean_ss} with Google Lens & Gemini..."):
             try:
-                scanned = analyze_photos(clean_ss, photos, keys)
+                scanned, lens_used = analyze_photos(clean_ss, photos, keys)
                 existing_ss = [row["SS Number"] for row in st.session_state["scan_history"]]
                 duplicate = clean_ss in existing_ss
                 scan_id = f"{clean_ss}_{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
@@ -618,7 +644,7 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                 }
                 st.session_state["scan_history"].append(row_record)
                 upsert_accuracy_record(row_record)
-                st.session_state["last_scan"] = (scan_id, clean_ss, scanned, duplicate)
+                st.session_state["last_scan"] = (scan_id, clean_ss, scanned, duplicate, lens_used)
                 st.session_state["scan_counter"] += 1
 
                 if keys.get("webhook_url"):
@@ -639,7 +665,7 @@ if st.button("Scan Photos", type="primary", width="stretch"):
                 st.error(f"Scan failed: {exc}")
 
 if "last_scan" in st.session_state:
-    scan_id, clean_ss, scanned, duplicate = st.session_state["last_scan"]
+    scan_id, clean_ss, scanned, duplicate, lens_used = st.session_state["last_scan"]
     if duplicate:
         st.warning(
             f"Saved {clean_ss}, but note that {clean_ss} was already scanned earlier in this batch. "
@@ -647,6 +673,11 @@ if "last_scan" in st.session_state:
         )
     else:
         st.success(f"Saved {clean_ss} to batch! Input boxes above are cleared and ready for the next item.")
+
+    if not lens_used:
+        st.caption(
+            "Note: Google Lens lookup was skipped (image host busy or monthly limit reached) — identified directly from your photos with Gemini."
+        )
 
     current_item = next(
         (x for x in st.session_state["scan_history"] if x.get("scan_id") == scan_id),
@@ -769,137 +800,3 @@ if st.session_state["scan_history"]:
         for i, r in enumerate(st.session_state["scan_history"], start=1)
     ]
     st.dataframe(
-        display_rows,
-        width="stretch",
-        hide_index=True,
-        column_config={
-            "Open Form": st.column_config.LinkColumn(
-                "Google Form",
-                display_text="Open Pre-Filled Form",
-            )
-        },
-    )
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Undo Last Item", width="stretch"):
-            removed = st.session_state["scan_history"].pop()
-            store = load_accuracy_store()
-            store["records"] = [
-                r for r in store["records"] if r.get("scan_id") != removed.get("scan_id")
-            ]
-            save_accuracy_store(store)
-            st.session_state.pop("last_scan", None)
-            st.rerun()
-    with col2:
-        if st.button("Clear Entire Batch", width="stretch"):
-            st.session_state["scan_history"] = []
-            st.session_state.pop("last_scan", None)
-            st.rerun()
-
-# --- One-Time Google Form Pre-Fill Connector ---
-st.divider()
-with st.expander("🔗 Google Form Pre-Fill Setup (One-Time Connection)", expanded=not bool(form_mapping)):
-    st.markdown(
-        """
-        1. Open your Google Form in edit mode and click the **three dots (`⋮`)** in the top-right corner → **Get pre-filled link**.
-        2. Type **`TESTSS`** for SS Number, **`TESTNAME`** for Product Name, pick **`A+ (New / Sealed) – Brand new, unopened, no use`** for Condition Grade, and type **`TESTDESC`** for Item Description.
-        3. Click **Get link** at the bottom → **Copy link**, paste it below, and click **Save Form Link**.
-        """
-    )
-    template_input = st.text_input(
-        "Sample Pre-Filled Google Form Link",
-        value=active_template,
-        placeholder="https://docs.google.com/forms/d/e/.../viewform?usp=pp_url&entry.123=TESTSS...",
-    )
-    if st.button("Save Form Link", width="stretch"):
-        parsed_test = parse_prefill_template(template_input)
-        if not parsed_test:
-            st.error(
-                "Could not detect the test fields. Make sure you typed TESTSS, TESTNAME, A+, and TESTDESC before clicking 'Get link'."
-            )
-        else:
-            store = load_accuracy_store()
-            store["prefill_template_url"] = template_input.strip()
-            save_accuracy_store(store)
-            detected = [
-                label
-                for key, label in [
-                    ("ss", "SS Number"),
-                    ("name", "Product Name"),
-                    ("grade", "Condition Grade"),
-                    ("desc", "Item Description"),
-                ]
-                if key in parsed_test
-            ]
-            st.success(f"Connected! Detected fields: {', '.join(detected)}.")
-            st.caption(
-                "Tip: To keep this saved permanently even if Streamlit Cloud restarts, also add this line in Streamlit Secrets:"
-            )
-            st.code(f'PREFILL_TEMPLATE_URL = "{template_input.strip()}"', language="toml")
-
-# --- Overall Search Accuracy & Continuous Improvement Tracker ---
-store = load_accuracy_store()
-all_records = store.get("records", [])
-
-with st.expander("📊 Overall App Search Accuracy & Continuous Improvement Tracker", expanded=True):
-    total_items_all = len(all_records)
-    total_images_all = sum(int(r.get("Image Count", 1)) for r in all_records)
-    ready_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Ready as-is")
-    tweak_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Minor tweak")
-    inacc_all = sum(1 for r in all_records if r.get("Accuracy Rating") == "Inaccurate")
-    rated_all = ready_all + tweak_all + inacc_all
-
-    exact_acc_str = f"{(ready_all / rated_all * 100):.0f}%" if rated_all else "—"
-    usable_acc_str = (
-        f"{((ready_all + tweak_all) / rated_all * 100):.0f}%" if rated_all else "—"
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Items Scanned", total_items_all)
-    m2.metric("Images Searched", total_images_all)
-    m3.metric("Ready As-Is %", exact_acc_str, help="Percentage of rated items needing zero edits")
-    m4.metric("Usable Rate %", usable_acc_str, help="Ready as-is + Minor tweak combined")
-
-    st.caption(
-        f"Breakdown of {rated_all} rated scan(s): "
-        f"**✅ Ready as-is:** {ready_all} · "
-        f"**✏️ Minor tweak:** {tweak_all} · "
-        f"**❌ Inaccurate:** {inacc_all} · "
-        f"**⏳ Unrated:** {total_items_all - rated_all}"
-    )
-
-    issue_counts: dict[str, int] = {}
-    for r in all_records:
-        iss = r.get("Feedback Issue", "None")
-        if iss and iss != "None":
-            issue_counts[iss] = issue_counts.get(iss, 0) + 1
-    if issue_counts:
-        sorted_issues = sorted(issue_counts.items(), key=lambda x: x[1], reverse=True)
-        summary_issues = ", ".join(f"{k} ({v})" for k, v in sorted_issues)
-        st.caption(f"**Top Flagged Issues:** {summary_issues}")
-
-    st.markdown("**🧠 Continuous Improvement: Custom Warehouse AI Rules**")
-    st.caption(
-        "Any rules written below—plus recent staff feedback notes—are automatically sent to Gemini on every future scan."
-    )
-    updated_rules = st.text_area(
-        "Permanent AI Instructions",
-        value=store.get("custom_rules", ""),
-        placeholder="e.g.\n- Always check box labels for exact model numbers and storage capacity.\n- Mention whether a UK plug or power cable is visible in the photos.",
-        height=95,
-        label_visibility="collapsed",
-    )
-    if st.button("Save AI Rules", width="stretch"):
-        store["custom_rules"] = updated_rules
-        save_accuracy_store(store)
-        st.success("AI rules updated! All future scans will follow these instructions.")
-
-    if all_records:
-        st.download_button(
-            label="Download Full All-Time Accuracy Report (.xlsx)",
-            data=build_all_time_report_bytes(all_records),
-            file_name="sandsco_all_time_accuracy_report.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
-        )
